@@ -2,9 +2,50 @@
 
 This repository explores chronological machine-learning and graph-analytics
 methods for identifying illicit activity in the Elliptic Bitcoin transaction
-dataset. It is a research/preprocessing project, not a production enforcement
+dataset, featuring **CRGRU (Calibrated Risk GRU)** — a Platt-calibrated
+temporal recurrent risk-scoring model built on the validation-selected Temporal
+GRU — alongside GCN, GraphSAGE, Temporal GRU, and Logistic Regression baselines.
+It is a research/preprocessing project, not a production enforcement
 system. Transaction labels are class 1 (illicit), class 2 (licit), and class 3
 (unknown).
+
+## Table of Contents
+
+- [Dashboard Demonstration](#dashboard-demonstration)
+- [Dashboard Screenshots](#dashboard-screenshots)
+- [Dataset and evaluation protocol](#dataset-and-evaluation-protocol)
+- [System Architecture](#system-architecture)
+- [Saved model results](#saved-model-results)
+  - [Proposed Model: CRGRU (Calibrated Risk GRU)](#proposed-model-crgru-calibrated-risk-gru)
+- [Research Evaluation Results](#research-evaluation-results)
+- [Graph analytics](#graph-analytics)
+- [Python environments and commands](#python-environments-and-commands)
+- [Batch inference](#batch-inference)
+- [Reproducibility and limitations](#reproducibility-and-limitations)
+- [Local dashboard](#local-dashboard)
+- [Citation](#citation)
+
+## Dashboard Demonstration
+
+A recorded end-to-end demonstration of the interactive Elliptic++ research
+dashboard—covering the Overview, Explorer, Model Lab, Inference, Metrics, and
+Graph Gallery views as well as live on-demand transaction scoring—is published on
+the GitHub `v1.0.0` release:
+
+- **Video Demonstration (`v1.0.0`)**: [Watch the Dashboard Demonstration on GitHub Releases](https://github.com/gamya222/EllipticPlusPlus-Project/releases/tag/v1.0.0)
+
+## Dashboard Screenshots
+
+Static UI screenshot image files are not currently checked into this
+repository; please refer to the
+[v1.0.0 Video Demonstration](https://github.com/gamya222/EllipticPlusPlus-Project/releases/tag/v1.0.0)
+for a visual walkthrough, or launch the interactive frontend locally using the
+[Local dashboard](#local-dashboard) instructions. The dashboard implementation
+lives in
+[`frontend/components/intelligence-dashboard.tsx`](frontend/components/intelligence-dashboard.tsx)
+and [`dashboard/index.html`](dashboard/index.html), and code-generated
+evaluation comparison plots are available under
+[`evaluation_metrics/graphs/`](evaluation_metrics/graphs/README.md).
 
 ## Dataset and evaluation protocol
 
@@ -30,7 +71,7 @@ Class 3 can remain as unlabeled graph/context data and can receive model
 outputs, but it is excluded from supervised metrics. The labeled test support
 is 16,670 transactions: 15,587 licit and 1,083 illicit (6.4967% illicit).
 
-## Architecture and technologies
+## System Architecture
 
 ```mermaid
 flowchart LR
@@ -80,8 +121,17 @@ non-interpolated illicit-class PR area.
 | GCN | 0.3662 | 0.5420 | 0.4371 | 0.4461 | `[[14571, 1016], [496, 587]]` |
 | GraphSAGE | 0.3166 | 0.5402 | 0.3992 | 0.5055 | `[[14324, 1263], [498, 585]]` |
 | Temporal GRU | 0.3555 | 0.7655 | 0.4855 | 0.7266 | `[[14084, 1503], [254, 829]]` |
-| GRU calibrated risk | 0.4997 | 0.7276 | 0.5925 | 0.7022 | `[[14798, 789], [295, 788]]` |
+| **CRGRU (Calibrated Risk GRU)** *(GRU calibrated risk)* | 0.4997 | 0.7276 | 0.5925 | 0.7022 | `[[14798, 789], [295, 788]]` |
 | Logistic Regression | 0.2115 | 0.7664 | 0.3315 | 0.4739 | `[[12493, 3094], [253, 830]]` |
+
+### Proposed Model: CRGRU (Calibrated Risk GRU)
+
+**CRGRU (Calibrated Risk GRU)** is our proposed calibrated risk-scoring
+component (stored as `risk_scorer` in evaluation exports and served as `CRGRU`
+in the dashboard). It pairs the validation-selected Temporal GRU—which encodes
+per-timestep feature-distribution summaries with each transaction's transformed
+features—with one-dimensional Platt (logistic) calibration to produce
+well-calibrated illicit-class risk probabilities.
 
 Test illicit prevalence is 6.4967%; all saved average-precision results exceed
 that reference. The risk-score result is Platt-calibrated GRU output, not an
@@ -94,9 +144,90 @@ The GCN uses two symmetrically normalized graph-convolution layers.
 GraphSAGE uses a two-layer mean-neighbor aggregator. The temporal GRU processes
 per-timestep mean feature summaries and combines the causal recurrent state
 with each node's features. Logistic Regression is a single linear classifier.
-The calibrated-risk component applies saved Platt coefficients to the
+The calibrated-risk component (CRGRU) applies saved Platt coefficients to the
 validation-selected GRU; it is the GRU's illicit score with calibration, not a
 fifth independently trained neural architecture.
+
+## Research Evaluation Results
+
+> **Provenance & Experiment Separation:** The tables below report the
+> **preprocessed ("After Preprocessing") historical GPU benchmark** saved in
+> [`evaluation_metrics/results/`](evaluation_metrics/results/) (produced on
+> Python 3.14.4 + PyTorch `2.13.0+cu132`, CUDA 13.2; Logistic Regression ran on
+> CPU) and summarized in [`models/comparison_report.md`](models/comparison_report.md).
+> They are kept strictly separate from the isolated
+> [Before-Preprocessing experiment](experiments/before_preprocessing/README.md)
+> and from any local CPU retraining runs under gitignored `models/*/artifacts/`.
+> No metric values have been modified or cross-mixed.
+
+### Classification Results (Preprocessed Historical GPU Benchmark)
+
+Evaluated over the 16,670 labeled held-out test transactions in timesteps
+35–49 (15,587 licit, 1,083 illicit; class 3 excluded). Hard decisions use the
+saved inference cutoff (`0.5`). Full precision values are stored in
+[`classification_results.csv`](evaluation_metrics/results/classification_results.csv)
+and [`classification_results.json`](evaluation_metrics/results/classification_results.json).
+
+| Model | Accuracy | Precision | Recall | F1-score | Specificity | MCC | Cohen's κ | Balanced Acc. | AUC-ROC | Log Loss |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| GCN | 0.9093 | 0.3662 | 0.5420 | 0.4371 | 0.9348 | 0.3986 | 0.3898 | 0.7384 | 0.8315 | 0.4048 |
+| GraphSAGE | 0.8944 | 0.3166 | 0.5402 | 0.3992 | 0.9190 | 0.3604 | 0.3456 | 0.7296 | 0.8694 | 0.2551 |
+| Temporal GRU | 0.8946 | 0.3555 | 0.7655 | 0.4855 | 0.9036 | 0.4754 | 0.4354 | 0.8345 | 0.9328 | 0.2680 |
+| **CRGRU (`risk_scorer`)** | **0.9350** | **0.4997** | 0.7276 | **0.5925** | **0.9494** | **0.5701** | **0.5585** | **0.8385** | 0.9213 | **0.1986** |
+| Logistic Regression | 0.7992 | 0.2115 | **0.7664** | 0.3315 | 0.8015 | 0.3299 | 0.2557 | 0.7839 | 0.8677 | 0.3929 |
+
+### Probability-Error (Regression-Style) Results (Preprocessed Historical GPU Benchmark)
+
+As documented in [`evaluation_metrics/README.md`](evaluation_metrics/README.md),
+these eight regression-style metrics compare continuous illicit probabilities
+against the binary `{0, 1}` target as descriptive score-error measures; the
+project is a binary classification task, not a separate regression task. `MAPE`
+is explicitly `undefined` for all models because licit targets equal zero.
+Full values are stored in
+[`regression_results.csv`](evaluation_metrics/results/regression_results.csv)
+and [`regression_results.json`](evaluation_metrics/results/regression_results.json).
+
+| Model | RMSE | MSE | MAE | R² | NRMSE | MedAE | Bias / ME | MAPE |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| GCN | 0.3539 | 0.1253 | 0.3129 | -1.0623 | 0.3539 | 0.3553 | +0.2457 | `undefined` |
+| GraphSAGE | 0.2792 | 0.0780 | 0.1848 | -0.2836 | 0.2792 | 0.0916 | +0.1189 | `undefined` |
+| Temporal GRU | 0.2808 | 0.0789 | 0.1609 | -0.2980 | 0.2808 | 0.0484 | +0.1343 | `undefined` |
+| **CRGRU (`risk_scorer`)** | **0.2298** | **0.0528** | **0.0933** | **0.1310** | **0.2298** | **0.0100** | **+0.0589** | `undefined` |
+| Logistic Regression | 0.3632 | 0.1319 | 0.2747 | -1.1718 | 0.3632 | 0.2531 | +0.2287 | `undefined` |
+
+### Evaluation Exports and Publication Figures
+
+- **Evaluation documentation & formulas**: [`evaluation_metrics/README.md`](evaluation_metrics/README.md)
+- **Aggregated CSV & JSON results**:
+  - [`evaluation_metrics/results/classification_results.csv`](evaluation_metrics/results/classification_results.csv) | [`.json`](evaluation_metrics/results/classification_results.json)
+  - [`evaluation_metrics/results/regression_results.csv`](evaluation_metrics/results/regression_results.csv) | [`.json`](evaluation_metrics/results/regression_results.json)
+  - [`evaluation_metrics/results/combined_results.csv`](evaluation_metrics/results/combined_results.csv)
+  - [`evaluation_metrics/results/model_comparison.json`](evaluation_metrics/results/model_comparison.json)
+- **Model comparison report**: [`models/comparison_report.md`](models/comparison_report.md)
+- **320 DPI Metric Comparison Charts**: [`evaluation_metrics/graphs/README.md`](evaluation_metrics/graphs/README.md) and [`generation_summary.json`](evaluation_metrics/graphs/generation_summary.json) (10 plots in [`evaluation_metrics/graphs/classification/`](evaluation_metrics/graphs/classification/) and 7 plots in [`evaluation_metrics/graphs/regression/`](evaluation_metrics/graphs/regression/); `mape_comparison.png` omitted because MAPE is undefined for binary zero-valued targets).
+
+### Before-Preprocessing Experiment and Prediction Artifacts
+
+An isolated benchmark on the original-scale 182-feature matrix (training-only
+median imputation, no median/IQR scaling or signed `log1p`, executed on
+PyTorch `2.11.0+cu128` CUDA 12.8 for neural models and CPU for Logistic
+Regression) is documented in
+[`experiments/before_preprocessing/README.md`](experiments/before_preprocessing/README.md)
+and [`evaluation_metrics/before_preprocessing/experiment_summary.json`](evaluation_metrics/before_preprocessing/experiment_summary.json):
+
+| Model | JSON Metric Report | Held-out Test Predictions CSV |
+|---|---|---|
+| GCN | [`gcn.json`](evaluation_metrics/before_preprocessing/gcn.json) | [`gcn_test_predictions.csv`](evaluation_metrics/before_preprocessing/gcn_test_predictions.csv) |
+| GraphSAGE | [`graphsage.json`](evaluation_metrics/before_preprocessing/graphsage.json) | [`graphsage_test_predictions.csv`](evaluation_metrics/before_preprocessing/graphsage_test_predictions.csv) |
+| Temporal GRU | [`gru.json`](evaluation_metrics/before_preprocessing/gru.json) | [`gru_test_predictions.csv`](evaluation_metrics/before_preprocessing/gru_test_predictions.csv) |
+| CRGRU (`calibrated_risk_scorer`) | [`calibrated_risk_scorer.json`](evaluation_metrics/before_preprocessing/calibrated_risk_scorer.json) | [`calibrated_risk_scorer_test_predictions.csv`](evaluation_metrics/before_preprocessing/calibrated_risk_scorer_test_predictions.csv) |
+| Logistic Regression | [`logistic_regression.json`](evaluation_metrics/before_preprocessing/logistic_regression.json) | [`logistic_regression_test_predictions.csv`](evaluation_metrics/before_preprocessing/logistic_regression_test_predictions.csv) |
+
+### Verification and Local Artifact Separation
+
+- **Tracked verification prediction snapshots (`elliptic-risk-verification-v1`)**: [`recovery/verification_20261031T201922Z/`](recovery/verification_20261031T201922Z/) ([`gcn.json`](recovery/verification_20261031T201922Z/gcn.json), [`graphsage.json`](recovery/verification_20261031T201922Z/graphsage.json), [`gru.json`](recovery/verification_20261031T201922Z/gru.json), [`logistic.json`](recovery/verification_20261031T201922Z/logistic.json), [`risk_scorer.json`](recovery/verification_20261031T201922Z/risk_scorer.json)).
+- **Gitignored local artifacts**: Local CPU training/scoring runs (`models/*/artifacts/`, `dashboard/test_model_predictions.csv`) are excluded by [`.gitignore`](.gitignore) and must not be conflated with the historical GPU benchmark tables above.
+- **Module-level model documentation**: [`models/gcn/README.md`](models/gcn/README.md), [`models/graphsage/README.md`](models/graphsage/README.md), [`models/gru/README.md`](models/gru/README.md), [`models/risk_predictor/README.md`](models/risk_predictor/README.md), and [`models/INFERENCE.md`](models/INFERENCE.md).
 
 ## Graph analytics
 
@@ -314,3 +445,22 @@ Troubleshooting:
   and `models/*/artifacts/` exist.
 - On WSL Ubuntu, PySpark and PyTorch scripts require `TORCH_USE_RTLD_GLOBAL=1`;
   do not mix Windows and Linux `node_modules` directories.
+
+## Citation
+
+If you use this codebase, the **CRGRU (Calibrated Risk GRU)** risk-scoring
+workflow, or the evaluation artifacts in academic work, please reference the
+GitHub repository:
+
+- **Repository**: <https://github.com/gamya222/EllipticPlusPlus-Project>
+
+```bibtex
+@software{ellipticplusplus_crgru,
+  title  = {Elliptic++ Transaction Graph Analytics and CRGRU (Calibrated Risk GRU)},
+  url    = {https://github.com/gamya222/EllipticPlusPlus-Project},
+  year   = {2026}
+}
+```
+
+A formal `CITATION.cff` file (with author metadata and release identifiers) can
+be added separately.
