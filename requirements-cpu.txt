@@ -1,0 +1,10 @@
+# CPU-only requirements (recommended for systems without NVIDIA CUDA GPUs,
+# including this machine's Intel Core i7-1360P + Intel Iris Xe setup).
+# Uses PyTorch's CPU wheel index first so Linux/WSL never pulls multi-GB CUDA wheels.
+
+--index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://pypi.org/simple
+
+-r requirements.txt
+torch>=2.11,<2.15
+

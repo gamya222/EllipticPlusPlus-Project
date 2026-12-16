@@ -13,7 +13,17 @@ const baseUrl = configuredBaseUrl ? configuredBaseUrl.replace(/\/$/, '') : ''
 export async function fetchBackend<T>(path: string, init?: RequestInit): Promise<T> {
   const targetUrl = baseUrl ? `${baseUrl}${path}` : path
   const response = await fetch(targetUrl, { ...init, headers: { Accept: 'application/json', ...init?.headers } })
-  if (!response.ok) throw new Error(`Backend request failed (${response.status})`)
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const payload = (await response.json()) as { error?: unknown; message?: unknown }
+      if (typeof payload?.error === 'string' && payload.error.trim()) detail = payload.error.trim()
+      else if (typeof payload?.message === 'string' && payload.message.trim()) detail = payload.message.trim()
+    } catch {
+      // Ignore non-JSON error responses
+    }
+    throw new Error(detail || `Backend request failed (${response.status})`)
+  }
   return response.json() as Promise<T>
 }
 
@@ -24,6 +34,7 @@ export function value(record: ApiRecord | null | undefined, keys: string[]): unk
 
 export function numberValue(record: ApiRecord | null | undefined, keys: string[]): number | null {
   const item = value(record, keys)
+  if (item === undefined || item === null || item === '' || typeof item === 'boolean') return null
   const parsed = typeof item === 'number' ? item : Number(item)
   return Number.isFinite(parsed) ? parsed : null
 }

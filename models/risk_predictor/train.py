@@ -63,6 +63,42 @@ def calibration_error(y_true: np.ndarray, probabilities: np.ndarray, bins: int =
     return result
 
 
+def select_validation_threshold(
+    y_true: np.ndarray,
+    probabilities: np.ndarray,
+    step: float = 0.001,
+) -> tuple[float, dict[str, object]]:
+    """Select the decision threshold maximizing validation macro F1 on validation labels only."""
+    best_threshold = 0.5
+    best_metrics: dict[str, object] | None = None
+    best_key = (-1.0, -1.0, -1.0)
+    grid_steps = int(round(1.0 / step))
+    for idx in range(1, grid_steps):
+        candidate = round(idx * step, 3)
+        if not (0.0 < candidate < 1.0):
+            continue
+        predicted = (probabilities >= candidate).astype(np.int8)
+        if not np.any(predicted == 1) or not np.any(predicted == 0):
+            continue
+        candidate_metrics = metrics(y_true, predicted, probabilities)
+        key = (
+            float(candidate_metrics["macro_f1"]),
+            float(candidate_metrics["illicit_f1"]),
+            -abs(candidate - 0.5),
+        )
+        if key > best_key:
+            best_key = key
+            best_threshold = candidate
+            best_metrics = candidate_metrics
+    if best_metrics is None:
+        best_metrics = metrics(
+            y_true,
+            (probabilities >= best_threshold).astype(np.int8),
+            probabilities,
+        )
+    return best_threshold, best_metrics
+
+
 def main() -> None:
     started = time.perf_counter()
     if not GRU_CHECKPOINT.is_file():
@@ -79,7 +115,7 @@ def main() -> None:
     config = checkpoint["config"]
     if RISK_ARTIFACT.is_file():
         scorer = torch.load(RISK_ARTIFACT, map_location="cpu", weights_only=False)
-        if scorer.get("gru_checkpoint") != str(GRU_CHECKPOINT):
+        if scorer.get("gru_checkpoint") not in (str(GRU_CHECKPOINT), GRU_CHECKPOINT.as_posix()):
             raise ValueError("Risk artifact references a different GRU checkpoint")
         checkpoint_sha256 = hashlib.sha256(GRU_CHECKPOINT.read_bytes()).hexdigest()
         if scorer.get("gru_checkpoint_sha256") != checkpoint_sha256:
@@ -142,9 +178,16 @@ def main() -> None:
     test_y = data.labels[test_rows].astype(np.int8)
     if slope is None or intercept is None:
         slope, intercept = fit_platt(raw_logits[validation_rows], validation_y)
+    validation_risk = sigmoid(slope * raw_logits[validation_rows] + intercept).astype(np.float32)
+    threshold, validation_result = select_validation_threshold(validation_y, validation_risk)
+    validation_baseline_0_5 = metrics(
+        validation_y,
+        (validation_risk >= 0.5).astype(np.int8),
+        validation_risk,
+    )
     test_risk = sigmoid(slope * raw_logits[test_rows] + intercept).astype(np.float32)
     all_test_risk = sigmoid(slope * raw_logits[all_test_rows] + intercept).astype(np.float32)
-    test_pred = (test_risk >= 0.5).astype(np.int8)
+    test_pred = (test_risk >= threshold).astype(np.int8)
     test_result = metrics(test_y, test_pred, test_risk)
     brier = float(np.mean((test_risk - test_y) ** 2))
     ece = calibration_error(test_y, test_risk)
@@ -154,8 +197,12 @@ def main() -> None:
         f"illicit={int(np.sum(validation_y == 1))} slope={slope:.6f} intercept={intercept:.6f}"
     )
     print(
+        f"VALIDATION_THRESHOLD_SELECTED threshold={threshold:.3f} "
+        + json.dumps(validation_result, sort_keys=True)
+    )
+    print(
         f"TEST labeled={test_y.size} licit={int(np.sum(test_y == 0))} "
-        f"illicit={int(np.sum(test_y == 1))}"
+        f"illicit={int(np.sum(test_y == 1))} threshold={threshold:.3f}"
     )
     print("TEST_RISK_METRICS " + json.dumps(test_result, sort_keys=True))
     print(f"TEST_BRIER_SCORE={brier:.6f} TEST_ECE_10_BINS={ece:.6f}")
@@ -180,11 +227,19 @@ def main() -> None:
             "licit": int(np.sum(validation_y == 0)),
             "illicit": int(np.sum(validation_y == 1)),
         },
+        "validation_threshold_selection": {
+            "timesteps": [VALIDATION_START, 34],
+            "method": "grid search over [0.001, 0.999] (step=0.001) maximizing validation macro F1",
+            "selected_threshold": threshold,
+            "baseline_fixed_threshold": 0.5,
+            "validation_at_selected_threshold": validation_result,
+            "validation_at_0_5": validation_baseline_0_5,
+        },
         "test_timesteps": [TEST_START, TEST_END],
         "test": test_result,
         "test_brier_score": brier,
         "test_expected_calibration_error_10_bins": ece,
-        "threshold": 0.5,
+        "threshold": threshold,
         "test_labels_used_for_fit_or_selection": False,
         "base_model": "temporal GRU selected on validation timesteps 31–34 and fitted only through timestep 30",
         "runtime_seconds": runtime,
@@ -192,7 +247,7 @@ def main() -> None:
         "peak_gpu_memory_bytes": peak_memory,
         "limitations": [
             "Calibration is assessed only on labeled transactions; class-3 unknown transactions have no ground-truth risk label.",
-            "The validation period is used for model selection and calibration, so a separate calibration split would provide a stronger calibration assessment.",
+            "The validation period is used for model selection, Platt calibration, and decision-threshold selection, so a separate calibration/threshold split would provide a stronger assessment.",
             "Same-timestep GRU summaries are transductive; aggregate-feature provenance remains external to this repository.",
         ],
     }
@@ -202,7 +257,7 @@ def main() -> None:
         "artifact_version": 1,
         "risk_score_definition": report["risk_score_definition"],
         "calibrator": {"type": "platt_logistic", "slope": slope, "intercept": intercept},
-        "gru_checkpoint": str(GRU_CHECKPOINT),
+        "gru_checkpoint": GRU_CHECKPOINT.as_posix(),
         "gru_checkpoint_sha256": hashlib.sha256(GRU_CHECKPOINT.read_bytes()).hexdigest(),
         "gru_config": config,
         "feature_names": checkpoint["feature_names"],
@@ -215,7 +270,11 @@ def main() -> None:
         "feature_centers": transform.centers,
         "feature_scales": transform.scales,
         "calibration_fit_timesteps": [VALIDATION_START, 34],
-        "threshold": 0.5,
+        "threshold": threshold,
+        "threshold_selection": {
+            "timesteps": [VALIDATION_START, 34],
+            "criterion": "validation macro F1 over 0.001 grid",
+        },
     }
     torch.save(artifact, RISK_ARTIFACT)
     print(f"RUNTIME_SECONDS={runtime:.3f} PEAK_GPU_MEMORY_BYTES={peak_memory}")

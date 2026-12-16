@@ -1,0 +1,26 @@
+# Core cross-platform Python dependencies for Elliptic++ Transaction Graph Analytics.
+#
+# Select a PyTorch variant for your hardware rather than installing PyTorch ad hoc:
+#   CPU-only hosts (Intel Iris Xe / integrated graphics / no NVIDIA GPU):
+#     pip install -r requirements-cpu.txt
+#   NVIDIA CUDA GPU hosts:
+#     pip install -r requirements-cuda.txt
+#
+# Environment notes:
+# - PyTorch Geometric (torch_geometric) is NOT required; GCN and GraphSAGE use
+#   native torch.sparse_coo_tensor operations.
+# - Local PySpark requires Java 17 or 21 (verified with OpenJDK 21.0.12.1 LTS).
+# - On Windows without Hadoop winutils.exe/HADOOP_HOME, PySpark Parquet jobs run
+#   inside WSL Ubuntu (.venv), while Windows native Python supports PyArrow-based
+#   inference, metrics evaluation, graph plotting, and dashboard/server.py.
+
+numpy>=2.0,<3
+pandas>=2.2,<4
+pyarrow>=18.0
+pyspark==4.2.0
+scikit-learn>=1.5
+scipy>=1.14
+networkx>=3.3
+matplotlib>=3.9
+pytest>=8.0
+

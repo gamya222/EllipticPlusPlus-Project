@@ -1,0 +1,11 @@
+# Optional CUDA GPU requirements for machines with NVIDIA GPUs and compatible drivers.
+# Kept separate from requirements.txt / requirements-cpu.txt for cross-machine portability.
+# Upstream repository environments verified torch==2.11.0+cu128 (CUDA 12.8, RTX 3050)
+# and torch==2.13.0+cu132 (CUDA 13.2). Change cu128 below if your driver requires cu126/cu132.
+
+--index-url https://download.pytorch.org/whl/cu128
+--extra-index-url https://pypi.org/simple
+
+-r requirements.txt
+torch>=2.11,<2.15
+

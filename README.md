@@ -62,10 +62,11 @@ It reads the raw edge CSV, processed transaction/edge Parquet, saved model and
 graph artifacts. On-demand scoring reuses `models.inference.EllipticInference`;
 it does not train models. The server binds to loopback only.
 
-The current WSL environment was checked with Python 3.14.4, PyTorch
-2.13.0+cu132 (CUDA 13.2; CUDA available), PyArrow 26.0.0, PySpark 4.2.0, and
-NetworkX 3.7. Java is required by local Spark. These are observed environment
-versions, not a pinned cross-platform dependency lockfile.
+Portable Python dependency manifests are provided at the repository root:
+
+- `requirements.txt`: shared core libraries (`numpy`, `pandas`, `pyarrow`, `pyspark==4.2.0`, `scikit-learn`, `scipy`, `networkx`, `matplotlib`, `pytest`). Note: `torch_geometric` is not used by any module in this repository.
+- `requirements-cpu.txt`: CPU-only PyTorch (`--index-url https://download.pytorch.org/whl/cpu`) plus `requirements.txt` for machines without an NVIDIA GPU (verified on Python 3.11.0, PyTorch `2.14.1+cpu`, PyArrow `26.0.x`, PySpark `4.2.0`, OpenJDK `21`, Matplotlib `3.11.2`).
+- `requirements-cuda.txt`: CUDA-enabled PyTorch (`cu128` index) plus `requirements.txt` for NVIDIA GPU hosts. Earlier saved benchmark CSVs in `evaluation_metrics/results/` were produced on Python 3.14.4 + PyTorch `2.13.0+cu132` (CUDA 13.2).
 
 ## Saved model results
 
@@ -117,25 +118,34 @@ heuristic is separately identified and uses same/earlier-timestep scored
 neighbors. It is a ranking measure, not a calibrated probability, causal
 explanation, or decision threshold. Graph analytics does not read labels.
 
-## WSL environment and commands
+## Python environments and commands
 
-Use the existing Ubuntu WSL distribution and project environment; no package
-installation is needed for the verified workflow:
+Choose the requirements manifest matching your hardware:
+
+- **CPU-only / integrated GPU machines** (e.g., Intel Core + Intel Iris Xe, no NVIDIA GPU):
+  ```bash
+  pip install -r requirements-cpu.txt
+  ```
+- **NVIDIA CUDA GPU machines** (CUDA 12.8+ driver):
+  ```bash
+  pip install -r requirements-cuda.txt
+  ```
+
+### Windows native Python vs. WSL Ubuntu (Spark)
+
+- **Windows native Python 3.11+**: Runs `dashboard/server.py` (with native in-process PyTorch CPU inference), `models.inference`, `evaluation_metrics`, `experiments`, and `pytest` directly via `pyarrow` without WSL.
+- **WSL2 Ubuntu (`.venv/` at repo root) + OpenJDK 21**: Required for PySpark Parquet jobs (`preprocessing/*.py` and `models.gcn.data.load_graph_data()`) unless Hadoop `winutils.exe` (`HADOOP_HOME`) is installed on Windows. In WSL2 with PyTorch installed, export `TORCH_USE_RTLD_GLOBAL=1` on commands importing PyTorch to prevent C++/OpenMP preloader conflicts:
 
 ```bash
-wsl -d Ubuntu
-cd /mnt/d/BDE_Project/EllipticPlusPlus-Project
-source ~/.venvs/elliptic-plus/bin/activate
+# Windows (PowerShell, inside repo root)
+python -m pytest tests evaluation_metrics/tests -v
+
+# WSL Ubuntu (inside repo root, using .venv/)
+source .venv/bin/activate
+TORCH_USE_RTLD_GLOBAL=1 python -m pytest tests evaluation_metrics/tests -v
 ```
 
-In this WSL environment, PyTorch imports require the process-scoped workaround
-`TORCH_USE_RTLD_GLOBAL=1`. It avoids the known CUDA library-preloader conflict
-without changing system environment settings. Use it on every command that
-imports PyTorch, including tests and inference:
-
-```bash
-TORCH_USE_RTLD_GLOBAL=1 python -m unittest tests.test_inference tests.test_preprocessing_invariants tests.test_graph_analytics -v
-```
+Note on before-preprocessing comparison metrics: `experiments/before_preprocessing/run_experiment.py --smoke-only` verifies model construction on CPU, while generating full prediction CSVs in gitignored `evaluation_metrics/before_preprocessing/artifacts/` unlocks the live Before-vs-After delta in `/api/evaluation`.
 
 The graph-analytics command is:
 
@@ -154,7 +164,11 @@ versioned JSON file and refuses to overwrite an existing destination. A small
 sample (one supported ID and one deliberate unknown ID) is:
 
 ```bash
-TORCH_USE_RTLD_GLOBAL=1 python -m models.inference --model gcn --tx-ids 13385567 -1 --output "$HOME/elliptic-inference/sample.json"
+# Windows native Python
+python -m models.inference --model gcn --tx-ids 13385567 -1 --output sample.json
+
+# WSL Ubuntu (.venv/)
+TORCH_USE_RTLD_GLOBAL=1 .venv/bin/python -m models.inference --model gcn --tx-ids 13385567 -1 --output "$HOME/elliptic-inference/sample.json"
 ```
 
 The model argument can be `gcn`, `graphsage`, `gru`, or `logistic`. Each output
@@ -167,7 +181,7 @@ zero.
 To score all 67,504 known test-period transactions for one selected model:
 
 ```bash
-TORCH_USE_RTLD_GLOBAL=1 python -m models.inference --all-test --model gcn --output "$HOME/elliptic-inference/gcn-test.json"
+python -m models.inference --all-test --model gcn --output gcn-test.json
 ```
 
 The full batch was not run as part of testing. The documented planning estimate
@@ -216,76 +230,48 @@ unseen transactions incrementally is not implemented.
 
 ## Local dashboard
 
-Run both the Python backend and Next.js frontend inside the same Ubuntu WSL
-distribution. This keeps the frontend's API rewrite to `127.0.0.1:8080` on the
-same Linux loopback as the backend. The backend binds to `127.0.0.1:8080`; the
-Next.js development server binds to `0.0.0.0:3000` so Windows can reach it
-through WSL localhost forwarding. No Windows-to-WSL relay or firewall change is
-needed. This is a local development configuration, not a production network
-deployment.
+The dashboard pairs the Python API server (`dashboard/server.py`, binding to
+`127.0.0.1:8080`) with the Next.js frontend in `frontend/` (default port `3000`,
+using `/api/*` rewrites to `http://127.0.0.1:8080/api/*` in
+`frontend/next.config.mjs`, or `NEXT_PUBLIC_API_BASE_URL` if set in
+`frontend/.env.local`). Both services run natively on Windows or side-by-side in
+WSL Ubuntu without cross-VM port proxying.
 
-### One-time frontend setup in WSL
+### Frontend setup
 
-The verified Ubuntu WSL setup uses Node.js 22.22.1 and npm 9.2.0 from Ubuntu's
-package repository. If Node.js is not installed in that WSL distribution, use
-its configured Ubuntu repository (this does not change Windows Node.js):
+Inside `frontend/`, install dependencies using the checked-in lockfile:
 
 ```bash
-sudo apt update
-sudo apt install nodejs npm
-node --version
-npm --version
-```
-
-Do not reuse the Windows `frontend/node_modules` inside Linux. Create a separate
-Linux-home copy of the current frontend source and configuration, excluding the
-Windows dependencies and build output. The repository contains both npm and
-pnpm lockfiles, and `package.json` names pnpm as its package manager. The
-following tested setup deliberately uses the checked-in `package-lock.json`
-with `npm ci`; keep the lockfiles consistent if changing dependencies.
-
-```bash
-mkdir -p ~/elliptic-plus-dashboard/frontend
-tar -C /mnt/d/BDE_Project/EllipticPlusPlus-Project/frontend \
-  --exclude=node_modules --exclude=.next -cf - . \
-  | tar -C ~/elliptic-plus-dashboard/frontend -xf -
-cd ~/elliptic-plus-dashboard/frontend
-export PATH=/usr/bin:/bin:$PATH
+cd frontend
 npm ci
+npm run build
 ```
 
-Repeat the `tar` copy command after changing frontend source or configuration
-in the repository. It updates the Linux copy without copying Windows
-`node_modules` or `.next`. Run `npm ci` again only when the dependency lockfile
-changes or the Linux dependencies need to be restored.
+(If running on WSL Ubuntu without Windows `node_modules`, keep a separate
+Linux build copy or run `npm ci` inside Linux so Linux and Windows native
+modules do not collide.)
 
 ### Start the services
 
-Open two Ubuntu WSL terminals and keep both running.
+Open two terminals in the repository root and keep both running.
 
-**Terminal 1 — Python backend:**
+**Terminal 1 — Python backend (Windows PowerShell or WSL with `TORCH_USE_RTLD_GLOBAL=1`):**
 
 ```bash
-cd /mnt/d/BDE_Project/EllipticPlusPlus-Project
-source /home/nishchay/.venvs/elliptic-plus/bin/activate
-export TORCH_USE_RTLD_GLOBAL=1
 python -u dashboard/server.py 8080
 ```
 
 **Terminal 2 — Next.js frontend:**
 
 ```bash
-cd /home/nishchay/elliptic-plus-dashboard/frontend
-export PATH=/usr/bin:/bin:$PATH
-hash -r
-which node
-which npm
-npm run dev -- --hostname 0.0.0.0 --port 3000
+cd frontend
+npm run start -- --hostname 127.0.0.1 --port 3000
+# or for live reload in development:
+npm run dev -- --hostname 127.0.0.1 --port 3000
 ```
 
-`which node` should report `/usr/bin/node`, not a path under `/mnt/c`. Wait for
-Next.js to report `Ready`, then open `http://localhost:3000` in the Windows
-browser. Check the API from Ubuntu with:
+Wait for Next.js to report `Ready`, then open `http://localhost:3000` in your
+browser. You can also verify the endpoints directly:
 
 ```bash
 curl -i http://127.0.0.1:8080/api/overview
@@ -293,49 +279,38 @@ curl -i http://127.0.0.1:3000/api/overview
 ```
 
 Both should return HTTP 200. The second request verifies the Next.js `/api/*`
-rewrite to the backend. If the page says it is connecting to the backend, first
-confirm both terminals are Ubuntu WSL terminals and that both commands are
-still running; do not start a second server on an occupied port.
+rewrite to the backend.
 
-The first score request initializes the inference engine and loads existing
-transaction/graph data and checkpoints into memory; allow several minutes and
+The first live score request (`GET/POST /api/score`) initializes
+`EllipticInference` in-process and loads existing transaction/graph data and
+checkpoints into memory; allow ~30–120 seconds (longer over WSL DrvFS) and
 roughly 1–2 GB host RAM for that first request. It performs inference only.
-Native transaction scoring requires the WSL Python virtual environment and
-`TORCH_USE_RTLD_GLOBAL=1`. Without PyTorch or the optional cached prediction
-CSV, known test transactions can be identified but model inference is reported
-unavailable; the backend will not substitute another model's score.
+Without PyTorch or an optional cached prediction CSV, known test transactions can
+be identified cleanly while model inference is reported as unavailable; the
+backend will never substitute another model's score.
 
 The frontend uses one Next.js page with hash-addressable client views: Overview,
-Explorer, Model Lab, Inference, Metrics, and Graph Gallery. It calls
-the backend through the `/api/*` rewrite in `frontend/next.config.mjs`. The
-read-only evaluation endpoints are `GET /api/evaluation` and `GET /api/graphs`;
-PNG files are exposed at `/api/metric-graphs/<task>/<metric>_comparison.png`.
-The JSON responses report undefined/unavailable values explicitly. MAPE is
-undefined for the binary target when true labels include zero. Graph Gallery
-images are code-generated PNG outputs from the saved evaluation CSVs, not plots
-recomputed by the browser at runtime. Regenerate them with
-`python -m evaluation_metrics.graphs.generate_all_graphs` when updated CSV
-results should be reflected; this updates the PNG files in
-`evaluation_metrics/graphs/`.
+Explorer, Model Lab, Inference, Metrics, and Graph Gallery. The read-only
+evaluation endpoints are `GET /api/evaluation` and `GET /api/graphs`; PNG files
+are exposed at `/api/metric-graphs/<task>/<metric>_comparison.png`. The JSON
+responses report undefined/unavailable values explicitly (`MAPE` is undefined for
+binary targets containing zeros). Graph Gallery images are code-generated PNG
+outputs from saved evaluation CSVs; regenerate them when CSVs change via:
+
+```bash
+python -m evaluation_metrics.graphs.generate_all_graphs
+```
 
 Troubleshooting:
 
-- Start both processes in separate terminals. The Python server alone does
-  not start the Next.js frontend; open port 3000 for the frontend.
-- If port 3000 or 8080 is already occupied, choose an unused port. If changing
-  the backend port, update `frontend/next.config.mjs` to the same loopback
-  backend address, then restart Next.js.
-- If port 3000 is occupied, start the frontend with
-  `npm run dev -- --hostname 0.0.0.0 --port 3001` and open
-  `http://localhost:3001`.
-- Native transaction scoring requires the existing WSL virtual environment
-  and `TORCH_USE_RTLD_GLOBAL=1` shown above. If the backend runs under a Python
-  environment without PyTorch and without the optional cached prediction CSV,
-  it will identify known test transactions but report their model inference as
-  unavailable; it will not substitute the calibrated risk for another model's
-  score.
-- If the page shows a backend connection or evaluation error, check that the
-  backend is listening at `http://127.0.0.1:8080/api/overview` and that the
-  local model/evaluation artifacts exist.
-- The first inference request may take several minutes to load model artifacts;
-  evaluation tables and generated PNGs are read without model training.
+- Start both processes in separate terminals (`dashboard/server.py` serves `/`,
+  the API, and legacy static dashboard assets on port `8080`; Next.js serves the
+  modern UI on port `3000`).
+- If port `3000` or `8080` is already occupied, choose an unused port (update
+  `frontend/next.config.mjs` and `frontend/.env.local` if changing backend port,
+  then rebuild/restart Next.js).
+- If the page shows `"CONNECTING TO BACKEND..."` or an evaluation error, confirm
+  `http://127.0.0.1:8080/api/overview` returns HTTP 200 and that local datasets
+  and `models/*/artifacts/` exist.
+- On WSL Ubuntu, PySpark and PyTorch scripts require `TORCH_USE_RTLD_GLOBAL=1`;
+  do not mix Windows and Linux `node_modules` directories.

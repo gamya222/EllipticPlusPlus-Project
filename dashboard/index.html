@@ -537,11 +537,11 @@
             <p class="text-[11px] text-slate-400 font-mono mt-0.5" id="diag-score-sub">GCN P(Illicit) Softmax</p>
           </div>
 
-          <!-- Card 3: Calibrated Risk (Platt GRU) -->
+          <!-- Card 3: CRGRU (Calibrated Risk GRU) -->
           <div class="glass-card rounded-2xl p-5 border-l-4 border-l-amber-400">
-            <p class="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">Calibrated Platt Risk</p>
+            <p class="text-[10.5px] font-bold uppercase tracking-wider text-slate-400">Calibrated Risk</p>
             <p class="text-2xl font-black text-amber-400 mt-1 font-mono" id="diag-risk">0.1580</p>
-            <p class="text-[11px] text-slate-400 font-mono mt-0.5" id="diag-risk-sub">Validation-Calibrated GRU</p>
+            <p class="text-[11px] text-slate-400 font-mono mt-0.5" id="diag-risk-sub">CRGRU (Calibrated Risk GRU)</p>
           </div>
 
           <!-- Card 4: Graph Rank Context -->
@@ -818,7 +818,7 @@
         const riskVal = (rec.risk && rec.risk.score !== null) ? rec.risk.score.toFixed(4) : '-';
         document.getElementById('diag-risk').textContent = riskVal;
         const subRisk = document.getElementById('diag-risk-sub');
-        if (subRisk) subRisk.textContent = 'Validation-Calibrated GRU';
+        if (subRisk) subRisk.textContent = 'CRGRU (Calibrated Risk GRU)';
 
         if (rec.suspicious_connection) {
           document.getElementById('diag-rank').textContent = `Rank #${rec.suspicious_connection.rank.toLocaleString()}`;

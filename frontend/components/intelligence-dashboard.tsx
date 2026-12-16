@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useState, useEffect, type ReactNode } from 'react'
+import { useMemo, useRef, useState, useEffect, type ReactNode } from 'react'
 import useSWR from 'swr'
 import { AnimatePresence, motion } from 'motion/react'
 import {
@@ -42,7 +42,7 @@ const preprocessingAlgorithms = [
   { id: 'graphsage', name: 'GraphSAGE', chartName: 'GraphSAGE' },
   { id: 'gru', name: 'Temporal GRU', chartName: 'GRU' },
   { id: 'logistic', name: 'Logistic Regression', chartName: 'Logistic' },
-  { id: 'risk_scorer', name: 'Calibrated Risk Scorer (Platt-Calibrated GRU)', chartName: 'Risk Scorer' },
+  { id: 'risk_scorer', name: 'CRGRU (Calibrated Risk GRU)', chartName: 'CRGRU' },
 ]
 
 const preprocessingMetrics = [
@@ -454,7 +454,7 @@ function Explorer({
       <div className="view-masthead">
         <Label>Investigation Workbench / 02</Label>
         <h1>Risk Explorer</h1>
-        <p>Dense, accountable review of empirical model predictions across the held-out test transactions.</p>
+        <p>Dense, accountable review of CRGRU (Calibrated Risk GRU) predictions across the held-out test transactions.</p>
       </div>
 
       <Card className="workbench-card">
@@ -464,7 +464,7 @@ function Explorer({
             <h2>{loading ? 'Synchronizing backend rankings...' : `${rows.length} visible test records`}</h2>
           </div>
           <div className="table-search-bar">
-            <Search size={18} />
+            <Search size={16} />
             <input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -485,41 +485,55 @@ function Explorer({
         ) : !rows.length ? (
           <Empty message="No matching test transactions found for this query." />
         ) : (
-          <div className="table-wrap">
-            <table className="dense-table">
+          <div className="table-wrap explorer-table-wrap">
+            <table className="dense-table explorer-table">
+              <colgroup>
+                <col style={{ width: '7%' }} />
+                <col style={{ width: '15%' }} />
+                <col style={{ width: '9%' }} />
+                <col style={{ width: '14%' }} />
+                <col style={{ width: '14%' }} />
+                <col style={{ width: '19%' }} />
+                <col style={{ width: '10%' }} />
+                <col style={{ width: '12%' }} />
+              </colgroup>
               <thead>
                 <tr>
-                  <th>Rank</th>
-                  <th>Transaction ID</th>
-                  <th>Timestep</th>
-                  <th>Model Probability</th>
-                  <th>Calibrated Risk</th>
-                  <th>Model Architecture</th>
-                  <th>Total Degree</th>
-                  <th>Risk Status</th>
+                  <th className="col-rank">Rank</th>
+                  <th className="col-tx">Transaction ID</th>
+                  <th className="col-timestep">Timestep</th>
+                  <th className="col-prob">Model Probability</th>
+                  <th className="col-risk">Calibrated Risk</th>
+                  <th className="col-model">Model Architecture</th>
+                  <th className="col-degree">Total Degree</th>
+                  <th className="col-status">Risk Status</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((record, index) => {
                   const cRisk = numberValue(record, ['calibrated_risk', 'calibratedRisk', 'calibrated_illicit_risk']) ?? 0
-                  const isHigh = cRisk >= 0.5
-                  const isElevated = cRisk >= 0.2 && cRisk < 0.5
+                  const riskThreshold = numberValue(record, ['calibrated_risk_threshold']) ?? 0.218
+                  const rawStatus = text(record, ['status', 'label'], '').toLowerCase()
+                  const isHigh = rawStatus ? rawStatus.includes('high') : cRisk >= riskThreshold
+                  const isElevated = rawStatus ? rawStatus.includes('elevated') : cRisk >= 0.15 && cRisk < riskThreshold
                   const statusClass = isHigh ? 'status-high' : isElevated ? 'status-elevated' : 'status-monitored'
+                  const modelLabel = text(record, ['model', 'model_name'], '—')
+                  const modelFull = text(record, ['model_full', 'model', 'model_name'], modelLabel)
 
                   return (
                     <tr key={String(pick(record, ['id', 'transaction_id', 'txId']) ?? index)}>
-                      <td className="font-mono text-muted font-bold">#{text(record, ['rank']) || index + 1}</td>
-                      <td className="font-mono text-cyan font-bold">{text(record, ['id', 'transaction_id', 'txId'])}</td>
-                      <td className="font-mono">{text(record, ['timestep', 'Time step'])}</td>
-                      <td className="font-mono">{num(record, ['probability', 'model_probability'])}</td>
-                      <td className={`font-mono font-bold ${isHigh ? 'text-coral' : isElevated ? 'text-amber' : 'text-cyan'}`}>
+                      <td className="col-rank font-mono text-muted font-bold">#{text(record, ['rank']) || index + 1}</td>
+                      <td className="col-tx font-mono text-cyan font-bold">{text(record, ['id', 'transaction_id', 'txId'])}</td>
+                      <td className="col-timestep font-mono">{text(record, ['timestep', 'Time step'])}</td>
+                      <td className="col-prob font-mono">{num(record, ['probability', 'model_probability'])}</td>
+                      <td className={`col-risk font-mono font-bold ${isHigh ? 'text-coral' : isElevated ? 'text-amber' : 'text-cyan'}`}>
                         {num(record, ['calibrated_risk', 'calibratedRisk', 'calibrated_illicit_risk'])}
                       </td>
-                      <td>
-                        <span className="model-chip">{text(record, ['model', 'model_name'])}</span>
+                      <td className="col-model">
+                        <span className="model-chip" title={modelFull}>{modelLabel}</span>
                       </td>
-                      <td className="font-mono">{text(record, ['total_degree'])}</td>
-                      <td>
+                      <td className="col-degree font-mono">{text(record, ['total_degree'])}</td>
+                      <td className="col-status">
                         <span className={`status-pill ${statusClass}`}>{text(record, ['status', 'label'])}</span>
                       </td>
                     </tr>
@@ -781,7 +795,7 @@ function EvaluationMetrics({ data, modelsData, loading, error, retry }: {
               </table>
             </div>
             <p className="evaluation-source performance-source-note">
-              Scores compare predicted illicit probabilities with binary test labels, not continuous transaction amounts. Before values are calculated from the saved original-scale experiment predictions; After values come from the saved regression results. Both use labeled timesteps 35–49 (16,670 records). MAPE is undefined because the target includes zeros. Bias / ME improvement means the signed error moves closer to zero. GRU epoch selection and Platt calibration both use validation timesteps 31–34, so calibration-period reuse remains a limitation.
+              Scores compare predicted illicit probabilities with binary test labels, not continuous transaction amounts. Before values are calculated from the saved original-scale experiment predictions; After values come from the saved regression results. Both use labeled timesteps 35–49 (16,670 records). MAPE is undefined because the target includes zeros. Bias / ME improvement means the signed error moves closer to zero. GRU epoch selection and CRGRU calibration both use validation timesteps 31–34, so calibration-period reuse remains a limitation.
             </p>
           </Card>
           <p className="evaluation-source">Source: <code>{String(data?.source || 'evaluation_metrics/results/*.csv')}</code>. These probability-versus-label regression measures are descriptive; they are not separate continuous-target tasks.</p>
@@ -926,8 +940,13 @@ function Inference({
   const row = records(score)[0]
   const [selectedModel, setSelectedModel] = useState<'gcn' | 'graphsage' | 'gru' | 'logistic'>('gcn')
   const [txInput, setTxInput] = useState('')
+  const [customTxInput, setCustomTxInput] = useState('')
   const [scoring, setScoring] = useState(false)
+  const [customScoring, setCustomScoring] = useState(false)
   const [customScore, setCustomScore] = useState<ApiRecord | null>(null)
+  const [submitError, setSubmitError] = useState<{ error: Error; source: 'preset' | 'custom' } | null>(null)
+  const [customError, setCustomError] = useState<string | null>(null)
+  const hasInitializedPreset = useRef(false)
 
   // Derive dynamic quick presets from real suspicious data
   const suspiciousRows = records(suspiciousData)
@@ -937,34 +956,179 @@ function Inference({
 
   // Automatically default input to top real entity once loaded
   useEffect(() => {
-    if (!txInput && dynamicPresets.length > 0) {
+    if (!hasInitializedPreset.current && !txInput && dynamicPresets.length > 0) {
+      hasInitializedPreset.current = true
       setTxInput(dynamicPresets[0])
     }
   }, [dynamicPresets, txInput])
 
-  const activeRecord = customScore || row
+  const customRecord = customScore ? records(customScore)[0] || customScore : undefined
+  const activeRecord = customRecord || row
+
+  const parseTransactionId = (rawValue: string): { txId?: number; error?: string } => {
+    const trimmed = rawValue.trim()
+    if (!trimmed) {
+      return { error: 'Please enter a Transaction ID.' }
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      return { error: 'Transaction ID must be a positive integer from the dataset.' }
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      return { error: 'Transaction ID must be a valid positive integer.' }
+    }
+    return { txId: parsed }
+  }
 
   const handleScore = async () => {
-    if (!txInput.trim()) return
+    const { txId: parsedTxId, error: validationError } = parseTransactionId(txInput)
+    if (parsedTxId === undefined) {
+      setSubmitError({
+        error: new Error(validationError || 'Transaction ID must be a valid integer.'),
+        source: 'preset',
+      })
+      return
+    }
+    setSubmitError(null)
+    setCustomError(null)
     setScoring(true)
     try {
       const res = await fetchBackend<ApiRecord>('/api/score', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tx_id: parseInt(txInput, 10), model: selectedModel }),
+        body: JSON.stringify({ tx_id: parsedTxId, model: selectedModel }),
       })
       setCustomScore(res)
     } catch (e) {
-      console.error(e)
+      setSubmitError({
+        error: e instanceof Error ? e : new Error('Inference request failed.'),
+        source: 'preset',
+      })
     } finally {
       setScoring(false)
     }
   }
 
-  const cRisk = numberValue(activeRecord, ['calibrated_risk', 'calibratedRisk', 'risk_score']) ?? 0
-  const prob = numberValue(activeRecord, ['probability', 'model_probability']) ?? 0
-  const isHigh = cRisk >= 0.5
-  const isElevated = cRisk >= 0.2 && cRisk < 0.5
+  const executeCustomScore = async () => {
+    const { txId: parsedTxId, error: validationError } = parseTransactionId(customTxInput)
+    if (parsedTxId === undefined) {
+      setCustomError(validationError || 'Please enter a valid Transaction ID.')
+      return
+    }
+    setCustomError(null)
+    setSubmitError(null)
+    setCustomScoring(true)
+    try {
+      const res = await fetchBackend<ApiRecord>('/api/score', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tx_id: parsedTxId, model: selectedModel }),
+      })
+      const resRecord = records(res)[0] || res
+      const status = text(resRecord, ['status'], '')
+      if (
+        status === 'unknown_transaction_id' ||
+        status === 'unsupported_timestep' ||
+        status === 'inference_unavailable'
+      ) {
+        setCustomError(
+          text(
+            resRecord,
+            ['explanation'],
+            status === 'unknown_transaction_id'
+              ? `Transaction ID ${parsedTxId} was not found in the known Elliptic++ dataset.`
+              : 'Model inference is unavailable for this transaction.'
+          )
+        )
+      }
+      setCustomScore(res)
+    } catch (e) {
+      const errObj = e instanceof Error ? e : new Error('Inference request failed.')
+      setCustomError(errObj.message)
+      setSubmitError({ error: errObj, source: 'custom' })
+    } finally {
+      setCustomScoring(false)
+    }
+  }
+
+  const handleCustomScore = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    await executeCustomScore()
+  }
+
+  const modelOutput = (activeRecord?.model_output || {}) as ApiRecord
+  const riskOutput = (activeRecord?.risk || {}) as ApiRecord
+  const groundTruth = (activeRecord?.ground_truth || {}) as ApiRecord
+  const evaluatedModel = text(activeRecord, ['model', 'requested_model'], selectedModel.toUpperCase()).toUpperCase()
+  const prob =
+    numberValue(activeRecord, ['probability', 'model_probability']) ??
+    numberValue(modelOutput, ['score'])
+  const modelThreshold =
+    numberValue(activeRecord, ['decision_threshold']) ??
+    numberValue(modelOutput, ['threshold']) ??
+    0.5
+  const cRisk =
+    numberValue(activeRecord, ['calibrated_risk', 'calibratedRisk', 'risk_score']) ??
+    numberValue(riskOutput, ['score'])
+  const riskThreshold =
+    numberValue(activeRecord, ['calibrated_risk_threshold']) ??
+    numberValue(riskOutput, ['threshold']) ??
+    0.218
+  const txTimestep = numberValue(activeRecord, ['timestep', 'Time step'])
+  const recordStatus = text(activeRecord, ['status'], '')
+  const isUnscored =
+    recordStatus === 'unknown_transaction_id' ||
+    recordStatus === 'unsupported_timestep' ||
+    recordStatus === 'inference_unavailable' ||
+    (prob === null && cRisk === null)
+  const rawPredClass = (
+    text(activeRecord, ['predicted_class', 'prediction'], '') ||
+    text(modelOutput, ['prediction'], '')
+  ).toLowerCase()
+  const predictedClass =
+    !isUnscored && (rawPredClass === 'illicit' || rawPredClass === 'licit')
+      ? rawPredClass
+      : !isUnscored && prob !== null
+        ? prob >= modelThreshold
+          ? 'illicit'
+          : 'licit'
+        : null
+  const isHigh = !isUnscored && cRisk !== null && cRisk >= riskThreshold
+  const isElevated = !isUnscored && cRisk !== null && cRisk >= 0.15 && cRisk < riskThreshold
+  const riskStatusLabel = isUnscored
+    ? recordStatus === 'unknown_transaction_id'
+      ? 'UNKNOWN ID'
+      : recordStatus === 'unsupported_timestep'
+        ? 'UNSUPPORTED TIMESTEP'
+        : 'UNAVAILABLE'
+    : isHigh
+      ? 'HIGH RISK'
+      : isElevated
+        ? 'ELEVATED RISK'
+        : 'MONITORED'
+  const gtAvailable = groundTruth?.available === true
+  const gtLabelRaw = text(groundTruth, ['label'], '').toLowerCase()
+  const gtRawClass = numberValue(groundTruth, ['raw_class'])
+  const gtDisplayLabel = gtAvailable
+    ? `${gtLabelRaw.toUpperCase()}${gtRawClass !== null ? ` (Class ${gtRawClass})` : ''}`
+    : gtRawClass === 3
+      ? 'UNAVAILABLE (Class 3 · Unknown)'
+      : 'UNAVAILABLE'
+  const gtMatchStatus =
+    gtAvailable && predictedClass && (gtLabelRaw === 'illicit' || gtLabelRaw === 'licit')
+      ? predictedClass === gtLabelRaw
+        ? `Matches ${evaluatedModel} prediction`
+        : `Differs from ${evaluatedModel} prediction`
+      : null
+  const modelChangedSinceEval =
+    !isUnscored &&
+    Boolean(activeRecord) &&
+    evaluatedModel !== selectedModel.toUpperCase()
+  const noticeText = isUnscored
+    ? text(activeRecord, ['explanation'], 'Model inference is unavailable for this transaction.')
+    : modelChangedSinceEval
+      ? `Showing stored output from ${evaluatedModel}. Click "Run Custom ID" or "Score Entity" to run ${selectedModel.toUpperCase()}.`
+      : 'Model outputs are empirical evidentiary signals, not definitive proof of financial crime.'
 
   return (
     <div className="inference-view">
@@ -1006,14 +1170,17 @@ function Inference({
                 <input
                   type="text"
                   value={txInput}
-                  onChange={(e) => setTxInput(e.target.value)}
+                  onChange={(e) => {
+                    setTxInput(e.target.value)
+                    if (submitError) setSubmitError(null)
+                  }}
                   placeholder="Enter Transaction ID..."
                 />
                 <button
                   type="button"
                   className="score-submit-btn"
                   onClick={handleScore}
-                  disabled={scoring || !txInput.trim()}
+                  disabled={scoring || customScoring || !txInput.trim()}
                 >
                   {scoring ? <RefreshCw size={16} className="spin" /> : <Zap size={16} />}
                   <span>{scoring ? 'Evaluating...' : 'Score Entity'}</span>
@@ -1027,12 +1194,53 @@ function Inference({
                 <span className="text-muted">Loading from API...</span>
               ) : (
                 dynamicPresets.map((id, idx) => (
-                  <button key={id} type="button" onClick={() => setTxInput(id)}>
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setTxInput(id)
+                      setSubmitError(null)
+                      setCustomError(null)
+                    }}
+                  >
                     Rank #{idx + 1} ({id})
                   </button>
                 ))
               )}
             </div>
+
+            <form className="form-group custom-tx-group" onSubmit={handleCustomScore} noValidate>
+              <label htmlFor="custom-tx-id-input">Custom Transaction ID</label>
+              <div className="tx-input-wrap custom-tx-input-wrap">
+                <input
+                  id="custom-tx-id-input"
+                  type="text"
+                  inputMode="numeric"
+                  value={customTxInput}
+                  onChange={(e) => {
+                    setCustomTxInput(e.target.value)
+                    if (customError) setCustomError(null)
+                  }}
+                  placeholder="Enter dataset Transaction ID..."
+                  aria-invalid={Boolean(customError)}
+                  aria-describedby={customError ? 'custom-tx-error' : undefined}
+                />
+                <button
+                  type="submit"
+                  className="custom-tx-submit-btn"
+                  disabled={scoring || customScoring}
+                >
+                  {customScoring ? <RefreshCw size={14} className="spin" /> : <Zap size={14} />}
+                  <span>{customScoring ? 'Scoring...' : 'Run Custom ID'}</span>
+                </button>
+              </div>
+              {customError && (
+                <p id="custom-tx-error" className="custom-tx-error" role="alert">
+                  <AlertTriangle size={14} />
+                  <span>{customError}</span>
+                </p>
+              )}
+            </form>
           </div>
         </Card>
 
@@ -1041,6 +1249,11 @@ function Inference({
 
           {loading ? (
             <Loading />
+          ) : submitError ? (
+            <ErrorState
+              error={submitError.error}
+              retry={submitError.source === 'custom' ? executeCustomScore : handleScore}
+            />
           ) : error ? (
             <ErrorState error={error} retry={retry} />
           ) : !activeRecord ? (
@@ -1049,40 +1262,89 @@ function Inference({
             <div className="score-readout-wrap">
               <div className="score-primary-gauges">
                 <div className="gauge-box">
-                  <span className="gauge-label">Raw Model Probability</span>
-                  <strong className="gauge-value text-cyan">{prob.toFixed(4)}</strong>
-                  <span className="gauge-sub">Continuous classification signal</span>
+                  <span className="gauge-label">Selected Model Probability</span>
+                  <strong className={`gauge-value ${predictedClass === 'illicit' ? 'text-coral' : 'text-cyan'}`}>
+                    {prob !== null ? prob.toFixed(4) : '—'}
+                  </strong>
+                  <span className="gauge-sub">
+                    {evaluatedModel} P(illicit) · cutoff {modelThreshold.toFixed(2)}
+                  </span>
                 </div>
 
                 <div className="gauge-box">
                   <span className="gauge-label">Calibrated Illicit Risk</span>
                   <strong className={`gauge-value ${isHigh ? 'text-coral' : isElevated ? 'text-amber' : 'text-cyan'}`}>
-                    {cRisk.toFixed(4)}
+                    {cRisk !== null ? cRisk.toFixed(4) : '—'}
                   </strong>
-                  <span className="gauge-sub">Validation-calibrated risk</span>
+                  <span className="gauge-sub">
+                    CRGRU (Calibrated Risk GRU) · cutoff {riskThreshold.toFixed(3)}
+                  </span>
                 </div>
               </div>
 
               <div className="inference-summary-strip">
                 <div className="strip-item">
                   <span>Evaluated Entity</span>
-                  <strong className="font-mono text-cyan">Tx {text(activeRecord, ['id', 'transaction_id', 'txId'])}</strong>
+                  <strong className="font-mono text-cyan">
+                    Tx {text(activeRecord, ['id', 'transaction_id', 'txId'])}
+                    {txTimestep !== null ? ` (T${txTimestep})` : ''}
+                  </strong>
                 </div>
                 <div className="strip-item">
-                  <span>Model Selector</span>
-                  <strong>{text(activeRecord, ['model', 'requested_model'])}</strong>
+                  <span>Evaluated Model</span>
+                  <strong>{evaluatedModel}</strong>
                 </div>
                 <div className="strip-item">
-                  <span>Risk Classification</span>
-                  <span className={`status-pill ${isHigh ? 'status-high' : isElevated ? 'status-elevated' : 'status-monitored'}`}>
-                    {isHigh ? 'HIGH RISK' : isElevated ? 'ELEVATED RISK' : 'MONITORED'}
+                  <span>Predicted Class</span>
+                  <span
+                    className={`status-pill ${
+                      predictedClass === 'illicit'
+                        ? 'status-high'
+                        : predictedClass === 'licit'
+                          ? 'status-monitored'
+                          : 'status-elevated'
+                    }`}
+                  >
+                    {predictedClass ? predictedClass.toUpperCase() : '—'}
+                  </span>
+                </div>
+                <div className="strip-item">
+                  <span>Calibrated Risk</span>
+                  <span className={`status-pill ${isUnscored || isHigh ? 'status-high' : isElevated ? 'status-elevated' : 'status-monitored'}`}>
+                    {riskStatusLabel}
                   </span>
                 </div>
               </div>
 
-              <div className="notice-box">
-                <ShieldCheck size={18} className="text-cyan" />
-                <p>Model outputs are empirical evidentiary signals, not definitive proof of financial crime.</p>
+              <div className="ground-truth-comparison">
+                <div className="ground-truth-header">
+                  <span>Known Ground-Truth Label (Comparison)</span>
+                  <span
+                    className={`status-pill ${
+                      gtAvailable
+                        ? gtLabelRaw === 'illicit'
+                          ? 'status-high'
+                          : 'status-monitored'
+                        : 'status-elevated'
+                    }`}
+                  >
+                    {gtDisplayLabel}
+                  </span>
+                </div>
+                <p className="ground-truth-note">
+                  {gtMatchStatus
+                    ? `${gtMatchStatus} (dataset ground truth shown separately from model inference).`
+                    : text(
+                        groundTruth,
+                        ['note'],
+                        'No ground-truth label is available in the dataset for this transaction; no evaluation metrics are computed.'
+                      )}
+                </p>
+              </div>
+
+              <div className={`notice-box ${isUnscored ? 'notice-error' : ''}`} role={isUnscored ? 'alert' : undefined}>
+                {isUnscored ? <AlertTriangle size={18} className="text-coral" /> : <ShieldCheck size={18} className="text-cyan" />}
+                <p>{noticeText}</p>
               </div>
             </div>
           )}

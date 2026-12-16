@@ -33,7 +33,7 @@ MODEL_DISPLAY_NAMES = {
     "graphsage": "GraphSAGE",
     "gru": "GRU",
     "logistic": "Logistic Regression",
-    "risk_scorer": "Calibrated Risk Scorer",
+    "risk_scorer": "CRGRU (Calibrated Risk GRU)",
 }
 
 
@@ -140,6 +140,7 @@ class DataStore:
         self.model_metrics = {}
         self.overview_stats = {}
         self.model_predictions_by_id = {}
+        self.ground_truth_by_id = {}
         self.loaded = False
 
     def load_data(self):
@@ -193,6 +194,15 @@ class DataStore:
                         "calibrated_risk": {"score": float(r["calibrated_risk"]), "prediction": r["calibrated_pred"]},
                     }
             print(f"  -> Loaded {len(self.model_predictions_by_id):,} verified multi-model test predictions")
+
+        # 6. Read-only dataset ground-truth labels for comparison in inference UI
+        classes_path = DATA_DIR / "raw/elliptic/txs_classes.csv"
+        if classes_path.exists():
+            with open(classes_path, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for r in reader:
+                    self.ground_truth_by_id[int(r["txId"])] = int(r["class"])
+            print(f"  -> Loaded {len(self.ground_truth_by_id):,} transaction class records")
 
         self.loaded = True
         print(f"[DataStore] Initialization completed in {time.time() - t0:.2f}s")
@@ -261,7 +271,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
         self.end_headers()
 
     def do_GET(self):
@@ -388,6 +398,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
         )
         before_models = {}
         before_reason = None
+        used_direct_predictions = False
+        used_artifact_predictions = False
+
+        def _relative_source(path: Path) -> str:
+            try:
+                return str(path.relative_to(PROJECT_ROOT)).replace("\\", "/")
+            except ValueError:
+                return str(path).replace("\\", "/")
+
         try:
             run_summary = json.loads((before_dir / "experiment_summary.json").read_text(encoding="utf-8"))
             if run_summary.get("schema_version") != "elliptic-before-preprocessing-run-v1" or not run_summary.get("completed"):
@@ -402,19 +421,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 values = {key: test.get(key) for key in before_metrics}
                 if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in values.values()):
                     raise ValueError(f"Before-preprocessing metrics are incomplete or non-finite for {model_id}.")
+                prediction_filename = before_prediction_files[model_id]
+                direct_prediction_path = before_dir / prediction_filename
+                artifact_prediction_path = before_dir / "artifacts" / prediction_filename
+                if direct_prediction_path.is_file():
+                    prediction_path = direct_prediction_path
+                    used_direct_predictions = True
+                else:
+                    prediction_path = artifact_prediction_path
+                    if artifact_prediction_path.is_file():
+                        used_artifact_predictions = True
                 before_models[model_id] = {
                     "metrics": values,
-                    "regression_metrics": calculate_probability_regression_metrics(
-                        before_dir / "artifacts" / before_prediction_files[model_id]
-                    ),
+                    "regression_metrics": calculate_probability_regression_metrics(prediction_path),
                     "test_count": test["count"],
                     "device": report.get("device"),
                     "selected_epoch": report.get("validation", {}).get("selected_epoch"),
-                    "source": str((before_dir / filename).relative_to(PROJECT_ROOT)).replace("\\", "/"),
+                    "source": _relative_source(before_dir / filename),
+                    "predictions_source": _relative_source(prediction_path),
                 }
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             before_reason = str(exc)
         before_status = "available" if len(before_models) == len(before_files) else ("partial" if before_models else "unavailable")
+        if used_direct_predictions and not used_artifact_predictions:
+            before_source = "evaluation_metrics/before_preprocessing/{model}.json and *_test_predictions.csv"
+        elif used_artifact_predictions and not used_direct_predictions:
+            before_source = "evaluation_metrics/before_preprocessing/{model}.json and artifacts/*_test_predictions.csv"
+        else:
+            before_source = (
+                "evaluation_metrics/before_preprocessing/{model}.json and "
+                "(*_test_predictions.csv or artifacts/*_test_predictions.csv)"
+            )
 
         self._send_json({
             "schema_version": "elliptic-evaluation-api-v1",
@@ -424,7 +461,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "groups": groups,
             "before_preprocessing": {
                 "status": before_status,
-                "source": "evaluation_metrics/before_preprocessing/{model}.json and artifacts/*_test_predictions.csv",
+                "source": before_source,
                 "models": before_models,
                 "reason": before_reason,
             },
@@ -613,13 +650,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
         end_idx = start_idx + limit
         page_items = filtered[start_idx:end_idx]
 
-        # Convert to clean numeric dictionary format
+        # Convert to clean numeric dictionary format (CRGRU / Calibrated Risk GRU)
+        risk_metrics = getattr(STORE, "model_metrics", {}).get("risk_predictor", {})
+        risk_threshold = float(risk_metrics.get("threshold", 0.218))
+        elevated_threshold = 0.15
+
         clean_records = []
         for r in page_items:
             tx_id_int = int(r["txId"])
-            c_risk = round(float(r["calibrated_illicit_risk"]), 4)
             pred_info = STORE.model_predictions_by_id.get(tx_id_int, {})
-            gcn_prob = pred_info.get("gcn", {}).get("score")
+            gru_prob = pred_info.get("gru", {}).get("score")
+            cal_score = pred_info.get("calibrated_risk", {}).get("score")
+            c_risk = round(
+                float(cal_score if cal_score is not None else r["calibrated_illicit_risk"]),
+                4,
+            )
+            has_calibrated_prediction = gru_prob is not None
+            risk_status = (
+                "High Risk"
+                if c_risk >= risk_threshold
+                else ("Elevated" if c_risk >= elevated_threshold else "Monitored")
+            )
+            has_raw_edges = bool(getattr(STORE, "in_edges", None) or getattr(STORE, "out_edges", None))
+            in_deg = (
+                len(STORE.in_edges.get(tx_id_int, []))
+                if has_raw_edges
+                else int(r["in_degree_asof"])
+            )
+            out_deg = (
+                len(STORE.out_edges.get(tx_id_int, []))
+                if has_raw_edges
+                else int(r["out_degree_asof"])
+            )
+            total_deg = in_deg + out_deg if has_raw_edges else int(r["directed_total_degree_asof"])
             clean_records.append({
                 "rank": int(r["rank"]),
                 "txId": tx_id_int,
@@ -628,13 +691,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "timestep": int(r["Time step"]),
                 "calibrated_illicit_risk": c_risk,
                 "calibrated_risk": c_risk,
-                "probability": round(float(gcn_prob), 4) if gcn_prob is not None else None,
-                "model": "GCN" if gcn_prob is not None else None,
-                "status": "High Risk" if c_risk >= 0.5 else ("Elevated" if c_risk >= 0.2 else "Monitored"),
-                "label": "High Risk" if c_risk >= 0.5 else ("Elevated" if c_risk >= 0.2 else "Monitored"),
-                "in_degree": int(r["in_degree_asof"]),
-                "out_degree": int(r["out_degree_asof"]),
-                "total_degree": int(r["directed_total_degree_asof"]),
+                "calibrated_risk_threshold": round(risk_threshold, 4),
+                "probability": round(float(gru_prob), 4) if gru_prob is not None else None,
+                "model": "CRGRU" if has_calibrated_prediction else None,
+                "model_full": "CRGRU (Calibrated Risk GRU)" if has_calibrated_prediction else None,
+                "status": risk_status,
+                "label": risk_status,
+                "in_degree": in_deg,
+                "out_degree": out_deg,
+                "total_degree": total_deg,
                 "scored_neighbors": int(r["scored_neighbor_count_asof"]),
                 "mean_neighbor_risk": round(float(r["mean_scored_neighbor_risk_asof"]), 4),
                 "suspicion_score": round(float(r["structural_suspicion_rank_score"]), 4),
@@ -831,21 +896,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
             },
             {
                 "id": "risk_scorer",
-                "name": "Calibrated Risk Scorer (Platt-Calibrated GRU)",
+                "name": "CRGRU (Calibrated Risk GRU)",
                 "type": "Calibrated Probability Model",
-                "precision": 0.4997,
-                "recall": 0.7276,
-                "f1": 0.5925,
+                "precision": 0.4241,
+                "recall": 0.6187,
+                "f1": 0.5032,
                 "pr_auc": 0.5886,
-                "benchmark_pr_auc": 0.7022,
-                "accuracy": 0.9350,
-                "ap_delta_pp": "+52.36 pp (artifact) / +63.72 pp (ref)",
+                "benchmark_pr_auc": 0.5886,
+                "accuracy": 0.9206,
+                "threshold": 0.218,
+                "ap_delta_pp": "+52.36 pp",
                 "confusion_matrix": {
-                    "tn": 14798, "fp": 789,
-                    "fn": 295, "tp": 788,
+                    "tn": 14677, "fp": 910,
+                    "fn": 413, "tp": 670,
                     "matrix_format": "[[TN, FP], [FN, TP]]",
-                    "licit_row": [14798, 789],
-                    "illicit_row": [295, 788],
+                    "licit_row": [14677, 910],
+                    "illicit_row": [413, 670],
                 },
                 "checkpoint_metrics": {
                     "source": "models/risk_predictor/artifacts/risk_predictor_metrics.json",
@@ -853,9 +919,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "pr_auc": 0.5886,
                     "brier_score": 0.0649,
                     "ece": 0.0907,
-                    "accuracy_at_0_5": 0.9350,
-                    "confusion_matrix_at_0_5": {"tn": 15587, "fp": 0, "fn": 1083, "tp": 0},
-                    "note": "Default 0.5 probability threshold yields 15,587 TN / 1,083 FN. PR-AUC measures continuous ranking quality.",
+                    "threshold": 0.218,
+                    "accuracy": 0.9206,
+                    "confusion_matrix": {"tn": 14677, "fp": 910, "fn": 413, "tp": 670},
+                    "note": "Validation-selected (T31–34) macro-F1 threshold 0.218 over CRGRU probabilities.",
                 },
                 "benchmark_reference": {
                     "source": "models/comparison_report.md",
@@ -867,7 +934,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "ap_delta_pp": "+63.72 pp",
                     "confusion_matrix": {"tn": 14798, "fp": 789, "fn": 295, "tp": 788},
                 },
-                "architecture": "Validation-calibrated (T31–34) Platt logistic sigmoid scaling on top of Temporal GRU logits",
+                "architecture": "Validation-calibrated (T31–34) CRGRU risk scoring on top of Temporal GRU logits (threshold 0.218)",
                 "runtime_seconds": 31.8,
                 "status": "fully_functional",
             },
@@ -902,6 +969,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 **confusion,
             }
             model_record.update(metrics)
+            model_record["threshold"] = round(float(artifact.get("threshold", 0.5)), 4)
             model_record["benchmark_pr_auc"] = metrics["pr_auc"]
             model_record["ap_delta_pp"] = (
                 f"+{(metrics['pr_auc'] * 100 - test['support']['illicit'] / test['count'] * 100):.2f} pp"
@@ -920,12 +988,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "confusion_matrix": confusion,
             }
             if artifact_id == "risk_predictor":
+                model_record["macro_f1"] = round(float(test["macro_f1"]), 4)
                 model_record["checkpoint_metrics"].update({
                     "brier_score": artifact.get("test_brier_score"),
                     "ece": artifact.get("test_expected_calibration_error_10_bins"),
                     "threshold": artifact.get("threshold"),
+                    "threshold_selection": artifact.get("validation_threshold_selection"),
                 })
 
+        risk_threshold = STORE.model_metrics.get("risk_predictor", {}).get("threshold", 0.5)
         data = {
             "status": "fully_functional",
             "benchmark_protocol": {
@@ -935,6 +1006,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "licit_support": 15587,
                 "base_illicit_prevalence_pct": 6.4967,
                 "decision_threshold": 0.5,
+                "classifier_decision_threshold": 0.5,
+                "risk_scorer_decision_threshold": round(float(risk_threshold), 4),
             },
             "pr_auc_discrepancy_investigation": {
                 "status": "served_from_local_artifacts",
@@ -951,11 +1024,56 @@ class DashboardHandler(BaseHTTPRequestHandler):
             m["model"] = m.get("id", "")
         self._send_json(data)
 
+    @staticmethod
+    def _build_ground_truth(tx_id: int) -> dict[str, Any]:
+        """Return known ground-truth label for comparison without exposing labels to model inference."""
+        gt_map = getattr(STORE, "ground_truth_by_id", {})
+        raw_class = gt_map.get(tx_id)
+        if raw_class == 1:
+            return {
+                "available": True,
+                "raw_class": 1,
+                "label": "illicit",
+                "status": "known",
+                "source": "data/raw/elliptic/txs_classes.csv",
+            }
+        if raw_class == 2:
+            return {
+                "available": True,
+                "raw_class": 2,
+                "label": "licit",
+                "status": "known",
+                "source": "data/raw/elliptic/txs_classes.csv",
+            }
+        if raw_class == 3:
+            return {
+                "available": False,
+                "raw_class": 3,
+                "label": "unknown",
+                "status": "unlabeled",
+                "source": "data/raw/elliptic/txs_classes.csv",
+                "note": "Ground-truth class is 3 (unknown/unlabeled) in Elliptic++; evaluation correctness is unavailable.",
+            }
+        return {
+            "available": False,
+            "raw_class": None,
+            "label": None,
+            "status": "unavailable",
+            "source": None,
+            "note": "No ground-truth label is available for this transaction ID.",
+        }
+
     def _handle_api_score_get(self, params: dict[str, list[str]]):
         """Serves default scored transaction on GET /api/score for SWR component initialization."""
         STORE.load_data()
-        tx_id_str = params.get("tx_id", [""])[0].strip()
-        model = params.get("model", ["gcn"])[0].lower()
+        tx_id_str = (params.get("tx_id") or params.get("id") or [""])[0].strip()
+        model = params.get("model", ["gcn"])[0].strip().lower()
+        if model not in ("gcn", "graphsage", "gru", "logistic"):
+            self._send_json(
+                {"error": f"Unsupported model: {model}. Supported: gcn, graphsage, gru, logistic"},
+                status=400,
+            )
+            return
         if tx_id_str:
             try:
                 tx_id = int(tx_id_str)
@@ -976,17 +1094,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"error": f"Invalid JSON payload: {e}"}, status=400)
             return
 
-        tx_id_raw = payload.get("tx_id")
-        model = payload.get("model", "gcn").lower()
+        if not isinstance(payload, dict):
+            self._send_json({"error": "JSON body must be an object."}, status=400)
+            return
 
+        tx_id_raw = payload.get("tx_id")
         if tx_id_raw is None:
+            tx_id_raw = payload.get("txId", payload.get("id"))
+        model_raw = payload.get("model", "gcn")
+        model = str(model_raw).strip().lower() if model_raw is not None else "gcn"
+
+        if tx_id_raw is None or (isinstance(tx_id_raw, str) and not tx_id_raw.strip()):
             self._send_json({"error": "Missing required field: tx_id"}, status=400)
             return
 
-        try:
-            tx_id = int(tx_id_raw)
-        except ValueError:
+        if isinstance(tx_id_raw, (bool, float)):
             self._send_json({"error": f"Invalid tx_id integer: {tx_id_raw}"}, status=400)
+            return
+
+        try:
+            tx_id = int(str(tx_id_raw).strip()) if isinstance(tx_id_raw, str) else int(tx_id_raw)
+        except (ValueError, TypeError):
+            self._send_json({"error": f"Invalid tx_id integer: {tx_id_raw}"}, status=400)
+            return
+
+        if tx_id <= 0:
+            self._send_json({"error": f"Transaction ID must be a positive integer: {tx_id}"}, status=400)
             return
 
         if model not in ("gcn", "graphsage", "gru", "logistic"):
@@ -1000,6 +1133,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _execute_inference(self, tx_id: int, model: str) -> dict[str, Any]:
         """Calls native EllipticInference in WSL, or serves verified individual model predictions from cache."""
         STORE.load_data()
+        ground_truth = self._build_ground_truth(tx_id)
+        risk_metrics = getattr(STORE, "model_metrics", {}).get("risk_predictor", {})
+        risk_threshold = float(risk_metrics.get("threshold", 0.218))
 
         # 1. Native in-process scoring if running in Python environment with PyTorch
         if HAS_NATIVE_INFERENCE:
@@ -1011,23 +1147,61 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     rec["id"] = str(tx_id)
                     rec["transaction_id"] = tx_id
                     rec["model"] = model.upper()
+                    rec["timestep"] = rec.get("Time step")
+                    rec["ground_truth"] = ground_truth
                     record_status = rec.get("status", "inference_unavailable")
                     response = {
                         "status": "fully_functional" if record_status == "scored" else record_status,
                         "execution_mode": "native_in_process",
+                        "id": str(tx_id),
+                        "transaction_id": tx_id,
+                        "timestep": rec.get("Time step"),
                         "model": model.upper(),
+                        "ground_truth": ground_truth,
                         "record": rec,
                         "records": [rec],
                         "items": [rec],
                         "data": [rec],
                     }
                     if record_status == "scored":
-                        m_score = rec["model_output"]["score"]
-                        r_score = rec["risk"]["score"]
-                        rec["probability"] = round(float(m_score), 4)
-                        rec["calibrated_risk"] = round(float(r_score), 4)
+                        m_score = float(rec["model_output"]["score"])
+                        m_pred = rec["model_output"]["prediction"]
+                        m_thresh = float(rec["model_output"].get("threshold", 0.5))
+                        r_score = float(rec["risk"]["score"])
+                        r_thresh = float(rec["risk"].get("threshold", risk_threshold))
+                        r_pred = "illicit" if r_score >= r_thresh else "licit"
+                        rec["probability"] = round(m_score, 4)
+                        rec["prediction"] = m_pred
+                        rec["predicted_class"] = m_pred
+                        rec["decision_threshold"] = round(m_thresh, 4)
+                        rec["calibrated_risk"] = round(r_score, 4)
+                        rec["calibrated_risk_threshold"] = round(r_thresh, 4)
+                        rec["calibrated_risk_prediction"] = r_pred
                         response["probability"] = rec["probability"]
+                        response["prediction"] = m_pred
+                        response["predicted_class"] = m_pred
+                        response["decision_threshold"] = rec["decision_threshold"]
                         response["calibrated_risk"] = rec["calibrated_risk"]
+                        response["calibrated_risk_threshold"] = rec["calibrated_risk_threshold"]
+                        response["calibrated_risk_prediction"] = r_pred
+                    else:
+                        rec["probability"] = None
+                        rec["prediction"] = None
+                        rec["predicted_class"] = None
+                        rec["calibrated_risk"] = None
+                        if record_status == "unknown_transaction_id":
+                            rec["explanation"] = (
+                                "Transaction ID was not found in the known Elliptic++ dataset."
+                            )
+                        elif record_status == "unsupported_timestep":
+                            rec["explanation"] = (
+                                "Only known transactions in held-out test period (Timesteps 35–49) are scoreable. "
+                                "Historical transactions (1–34) are reserved for training."
+                            )
+                        response["probability"] = None
+                        response["prediction"] = None
+                        response["predicted_class"] = None
+                        response["calibrated_risk"] = None
                     return response
                 except Exception as e:
                     print(f"[Inference Error] Native call failed: {e}")
@@ -1041,6 +1215,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             m_res = pred_entry[model]
             r_res = pred_entry["calibrated_risk"]
             ts = pred_entry["timestep"]
+            m_score = float(m_res["score"])
+            m_pred = m_res["prediction"]
+            r_score = float(r_res["score"])
+            r_pred = "illicit" if r_score >= risk_threshold else "licit"
 
             # Graph statistics from node graph analytics or adjacency index
             in_deg = int(susp["in_degree_asof"]) if susp else len(STORE.in_edges.get(tx_id, []))
@@ -1056,22 +1234,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "txId": tx_id,
                 "transaction_id": tx_id,
                 "Time step": ts,
-                "status": "High Risk" if r_res["score"] >= 0.5 else ("Elevated" if r_res["score"] >= 0.2 else "Monitored"),
-                "label": "High Risk" if r_res["score"] >= 0.5 else ("Elevated" if r_res["score"] >= 0.2 else "Monitored"),
+                "timestep": ts,
+                "status": "scored",
+                "label": "High Risk" if r_score >= risk_threshold else ("Elevated" if r_score >= 0.15 else "Monitored"),
                 "model": model.upper(),
                 "requested_model": model,
-                "probability": round(m_res["score"], 4),
-                "calibrated_risk": round(r_res["score"], 4),
+                "probability": round(m_score, 4),
+                "prediction": m_pred,
+                "predicted_class": m_pred,
+                "decision_threshold": 0.5,
+                "calibrated_risk": round(r_score, 4),
+                "calibrated_risk_threshold": round(risk_threshold, 4),
+                "calibrated_risk_prediction": r_pred,
+                "ground_truth": ground_truth,
                 "model_output": {
                     "score_type": "illicit_class_probability",
-                    "score": round(m_res["score"], 6),
-                    "prediction": m_res["prediction"],
+                    "score": round(m_score, 6),
+                    "prediction": m_pred,
                     "threshold": 0.5,
                 },
                 "risk": {
                     "score_type": "validation_calibrated_gru_illicit_probability",
-                    "score": round(r_res["score"], 6),
-                    "threshold": 0.5,
+                    "score": round(r_score, 6),
+                    "threshold": round(risk_threshold, 4),
                 },
                 "graph_statistics": {
                     "in_degree": in_deg,
@@ -1091,9 +1276,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "execution_mode": "verified_artifact_bridge",
                 "id": str(tx_id),
                 "transaction_id": tx_id,
+                "timestep": ts,
                 "model": model.upper(),
-                "probability": round(m_res["score"], 4),
-                "calibrated_risk": round(r_res["score"], 4),
+                "probability": round(m_score, 4),
+                "prediction": m_pred,
+                "predicted_class": m_pred,
+                "decision_threshold": 0.5,
+                "calibrated_risk": round(r_score, 4),
+                "calibrated_risk_threshold": round(risk_threshold, 4),
+                "calibrated_risk_prediction": r_pred,
+                "ground_truth": ground_truth,
                 "record": rec,
                 "records": [rec],
                 "items": [rec],
@@ -1103,13 +1295,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
         # A known test transaction without a model runtime or verified score is unavailable,
         # not unsupported; reserve the scope status for IDs not present in the test artifact.
         if tx_id in STORE.suspicious_by_id:
+            ts = int(STORE.suspicious_by_id[tx_id]["Time step"])
             known_record = {
                 "id": str(tx_id),
                 "txId": tx_id,
                 "transaction_id": tx_id,
-                "timestep": int(STORE.suspicious_by_id[tx_id]["Time step"]),
+                "Time step": ts,
+                "timestep": ts,
                 "status": "inference_unavailable",
+                "model": model.upper(),
                 "requested_model": model,
+                "probability": None,
+                "prediction": None,
+                "predicted_class": None,
+                "calibrated_risk": None,
+                "ground_truth": ground_truth,
                 "explanation": (
                     "This held-out transaction is known, but no cached model prediction is available "
                     "and the native PyTorch inference runtime could not be initialized."
@@ -1118,6 +1318,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return {
                 "status": "inference_unavailable",
                 "execution_mode": "no_model_runtime_or_prediction_cache",
+                "id": str(tx_id),
+                "transaction_id": tx_id,
+                "timestep": ts,
+                "model": model.upper(),
+                "probability": None,
+                "prediction": None,
+                "predicted_class": None,
+                "calibrated_risk": None,
+                "ground_truth": ground_truth,
                 "record": known_record,
                 "records": [known_record],
                 "items": [known_record],
@@ -1125,16 +1334,38 @@ class DashboardHandler(BaseHTTPRequestHandler):
             }
 
         # 3. If transaction is outside held-out test range (35–49) or unknown
+        is_unknown_id = bool(getattr(STORE, "ground_truth_by_id", {})) and ground_truth["raw_class"] is None
+        status_code = "unknown_transaction_id" if is_unknown_id else "unsupported_timestep"
+        explanation = (
+            "Transaction ID was not found in the known Elliptic++ dataset."
+            if is_unknown_id
+            else "Only known transactions in held-out test period (Timesteps 35–49) are scoreable. Historical transactions (1–34) are reserved for training."
+        )
         unsupp_rec = {
             "id": str(tx_id),
             "txId": tx_id,
             "transaction_id": tx_id,
-            "status": "unsupported_timestep",
-            "explanation": "Only known transactions in held-out test period (Timesteps 35–49) are scoreable. Historical transactions (1–34) are reserved for training.",
+            "status": status_code,
+            "model": model.upper(),
+            "requested_model": model,
+            "probability": None,
+            "prediction": None,
+            "predicted_class": None,
+            "calibrated_risk": None,
+            "ground_truth": ground_truth,
+            "explanation": explanation,
         }
         return {
-            "status": "awaiting_historical_data",
+            "status": status_code if is_unknown_id else "awaiting_historical_data",
             "execution_mode": "scope_restricted",
+            "id": str(tx_id),
+            "transaction_id": tx_id,
+            "model": model.upper(),
+            "probability": None,
+            "prediction": None,
+            "predicted_class": None,
+            "calibrated_risk": None,
+            "ground_truth": ground_truth,
             "record": unsupp_rec,
             "records": [unsupp_rec],
             "items": [unsupp_rec],
@@ -1162,11 +1393,18 @@ class DualStackThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
+class LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    """Multi-threaded IPv4 loopback server with headroom for bursty UI asset requests."""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
 def run_server(port: int = 8080):
     os.chdir(PROJECT_ROOT)
     STORE.load_data()
     server_address = ("127.0.0.1", port)
-    httpd = ThreadingHTTPServer(server_address, DashboardHandler)
+    httpd = LoopbackThreadingHTTPServer(server_address, DashboardHandler)
 
     print(f"\n" + "=" * 78)
     print(f"  ELLIPTIC++ AI FINANCIAL-CRIME INTELLIGENCE DASHBOARD")
